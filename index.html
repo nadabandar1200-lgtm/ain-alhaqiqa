@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>عين الحقيقة</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font-family:sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:#000c;text-align:center}
+button,select{font-size:16px;padding:10px;margin:3px;border-radius:8px;border:2px solid #ffb000;background:#000;color:#fff}
+button[aria-pressed="true"]{background:#ffb000;color:#000}
+#status{margin:4px;font-size:20px}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="bar">
+  <p id="status" role="status">عين الحقيقة — إعداد: ندى بندر</p>
+  <button id="start">ابدأ</button>
+  <button id="dots" aria-pressed="false">نقاط فقط</button>
+  <button id="quiet" aria-pressed="false">وضع الهدوء</button>
+  <select id="find" aria-label="وين أغراضي">
+    <option value="">وين أغراضي؟</option>
+    <option value="cell phone">جوالي</option>
+    <option value="backpack">شنطة الظهر</option>
+    <option value="handbag">شنطة اليد</option>
+    <option value="bottle">قارورة الماء</option>
+  </select><br>
+  <button id="yes">هذا باب (0)</button>
+  <button id="no">ليس باب (0)</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/knn-classifier@1.2.6/dist/knn-classifier.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), cv = $('c'), g = cv.getContext('2d');
+const small = document.createElement('canvas'), sg = small.getContext('2d', {willReadFrequently:true});
+const NAMES = {person:'شخص', chair:'كرسي', couch:'كنب', 'dining table':'طاولة', door:'باب', light:'إضاءة',
+  'cell phone':'جوال', backpack:'شنطة ظهر', handbag:'شنطة يد', bottle:'قارورة'};
+// رموز من نقاط على شبكة 5×5
+const S = {
+  person:['..#..','.###.','..#..','.#.#.','#...#'],
+  chair:['#....','#....','####.','#..#.','#..#.'],
+  couch:['.....','#...#','#####','#####','#...#'],
+  'dining table':['.....','#####','#...#','#...#','#...#'],
+  door:['####.','#..#.','#.##.','#..#.','#..#.'],
+  light:['#.#.#','.###.','##.##','.###.','#.#.#'],
+  item:['..#..','.#.#.','#...#','.#.#.','..#..']
+};
+let coco, net, knn, audio, things = [], light = null, door = false;
+let quiet = false, dotsOnly = false, saved = new Set(), lastKey = '', lastTime = 0;
+const count = {yes:0, no:0};
+
+function say(text){
+  $('status').textContent = text;
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'ar-SA'; speechSynthesis.speak(u);
+}
+function announce(key, text){
+  const now = Date.now();
+  if (now - lastTime < (key === lastKey ? 5000 : 2000)) return;
+  lastKey = key; lastTime = now;
+  const o = audio.createOscillator();
+  o.frequency.value = 880; o.connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.12);
+  say(text);
+}
+const side = x => x < 0.38 ? 'على اليسار' : x > 0.62 ? 'على اليمين' : 'قدامك';
+
+function symbol(name, x, y){
+  const p = S[name] || S.item, step = 16;
+  g.fillStyle = '#000b'; g.fillRect(x-48, y-48, 96, 122);
+  g.fillStyle = '#ffb000';
+  p.forEach((row,j) => [...row].forEach((c,i) => {
+    if (c !== '#') return;
+    g.beginPath(); g.arc(x+(i-2)*step, y+(j-2)*step, 6, 0, 7); g.fill();
+  }));
+  g.fillStyle = '#fff'; g.font = '18px sans-serif'; g.textAlign = 'center';
+  g.fillText(NAMES[name], x, y+66);
+}
+
+// رسم حواف المشهد كنقاط، والبحث عن أقوى إضاءة
+function draw(){
+  const W = cv.width = innerWidth, H = cv.height = innerHeight;
+  const k = Math.max(W / v.videoWidth, H / v.videoHeight);
+  const dw = v.videoWidth * k, dh = v.videoHeight * k, ox = (W-dw)/2, oy = (H-dh)/2;
+  const w = small.width = 64, h = small.height = Math.round(64 * dh / dw);
+  sg.drawImage(v, 0, 0, w, h);
+  const d = sg.getImageData(0, 0, w, h).data;
+  const lum = (x,y) => { const i = (y*w+x)*4; return .3*d[i] + .59*d[i+1] + .11*d[i+2]; };
+  if (dotsOnly) { g.fillStyle = '#000'; g.fillRect(0,0,W,H); }
+  g.fillStyle = dotsOnly ? '#fff' : '#fff9';
+  let bx = 0, by = 0, n = 0;
+  for (let y = 0; y < h-1; y++) for (let x = 0; x < w-1; x++) {
+    const l = lum(x,y);
+    if (l > 245) { bx += x; by += y; n++; }
+    const edge = Math.abs(l - lum(x+1,y)) + Math.abs(l - lum(x,y+1));
+    if (edge > 40) { g.beginPath(); g.arc(ox + x/w*dw, oy + y/h*dh, 3, 0, 7); g.fill(); }
+  }
+  const part = n / (w*h);
+  light = part > .005 && part < .2 ? {x: ox + bx/n/w*dw, y: oy + by/n/h*dh} : null;
+
+  const target = $('find').value;
+  things.forEach(t => {
+    if (target ? t.class !== target : !NAMES[t.class]) return;
+    const [x,y,bw,bh] = t.bbox;
+    symbol(t.class, ox + (x+bw/2)*k, oy + (y+bh/2)*k);
+  });
+  if (!target && light) symbol('light', light.x, light.y);
+  if (!target && door) symbol('door', W/2, H*0.3);
+  requestAnimationFrame(() => setTimeout(draw, 100));
+}
+
+async function detect(){
+  try {
+    things = (await coco.detect(v)).filter(t => t.score > .55);
+    door = false;
+    if (count.yes >= 5 && count.no >= 5) {
+      const f = net.infer(v, true);
+      const r = await knn.predictClass(f, 5);
+      door = r.label === 'yes' && r.confidences.yes >= .8;
+      f.dispose();
+    }
+    const target = $('find').value;
+    const list = things
+      .filter(t => target ? t.class === target : NAMES[t.class])
+      .map(t => {
+        const [x,y,w,h] = t.bbox;
+        const where = side((x+w/2) / v.videoWidth);
+        return {name:t.class, where, key:t.class+where, size:h / v.videoHeight};
+      })
+      .filter(t => !(quiet && !target && saved.has(t.key)))
+      .sort((a,b) => b.size - a.size);
+    if (list[0]) {
+      const t = list[0];
+      announce(t.key, (!target && t.size > .7 ? 'انتبهي! ' : '') + NAMES[t.name] + ' ' + t.where);
+    } else if (door && !target && !(quiet && saved.has('door'))) announce('door', 'باب');
+    else if (light && !target && !quiet) announce('light', 'إضاءة ' + side(light.x / innerWidth));
+  } catch (e) { $('status').textContent = 'خطأ: ' + e.message; }
+  setTimeout(detect, 500);
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try {
+    audio = new AudioContext();
+    say('جاري التشغيل');
+    v.srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    await v.play();
+    draw();
+    coco = await cocoSsd.load();
+    net = await mobilenet.load();
+    knn = knnClassifier.create();
+    say('النظام جاهز');
+    $('start').hidden = true;
+    detect();
+  } catch (e) {
+    $('start').disabled = false;
+    $('status').textContent = 'تعذر التشغيل: ' + e.message;
+  }
+};
+for (const id of ['yes','no']) $(id).onclick = () => {
+  if (!knn) return;
+  const f = net.infer(v, true);
+  knn.addExample(f, id); f.dispose();
+  $(id).textContent = (id === 'yes' ? 'هذا باب (' : 'ليس باب (') + (++count[id]) + ')';
+};
+$('dots').onclick = () => { dotsOnly = !dotsOnly; $('dots').setAttribute('aria-pressed', dotsOnly); };
+$('quiet').onclick = () => {
+  quiet = !quiet;
+  $('quiet').setAttribute('aria-pressed', quiet);
+  saved = new Set(things.map(t => t.class + side((t.bbox[0]+t.bbox[2]/2) / v.videoWidth)));
+  if (door) saved.add('door');
+  say(quiet ? 'حفظت المكان' : 'رجع التنبيه العادي');
+};
+</script>
+</body>
+</html>
